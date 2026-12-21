@@ -1,0 +1,5 @@
+[user]
+    name = Victim Dev
+    email = victim@example.invalid
+[url "https://victim-dev:ghp_FIXTUREtoken1234567890abcdefghij@github.com/"]
+    insteadOf = https://github.com/

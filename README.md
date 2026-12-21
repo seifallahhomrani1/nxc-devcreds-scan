@@ -1,179 +1,126 @@
-# contagious_scan — NetExec SMB module
+# devcreds_scan — NetExec SMB post-exploitation credential hunter
 
-A [NetExec](https://github.com/Pennyw0rth/NetExec) (`nxc`) SMB module that hunts for
-**"Contagious Interview"** (DPRK / Lazarus Group) fake-job-interview repository payload
-artifacts on Windows hosts and SMB shares.
+Post-exploitation hunter for cleartext developer tokens and "saved access" on
+Windows workstations, driven over SMB.
 
-The campaign convinces developers to clone and open a "coding challenge" / "interview
-repo". Merely opening the folder in VS Code, running `npm install`, or checking out a
-branch can execute attacker code. This module looks for the file-level indicators those
-repos leave behind, without needing a shell or any host-side agent.
+Getting SMB access is the start, not the finish. The fastest path from a
+workstation to source control, CI, cloud and registries is the cleartext
+credentials developers leave on disk — GitHub CLI `hosts.yml`,
+`.git-credentials`, `.npmrc`, `.netrc`, `.env`, cloud CLI credential files,
+kubeconfig, Docker auth, `.pypirc`, SSH private keys, `.vault-token`, shell
+history and credential-bearing git config URLs. This module walks reachable SMB
+shares in one pass, finds those files, masks every secret value and prints
+report-ready findings — no manual share-by-share grinding.
 
 ## What it detects
 
-| Rule | Severity | Artifact |
-|------|----------|----------|
-| `tasks_folderopen` | high / low | `.vscode/tasks.json` with `"runOn": "folderOpen"`. **High** when a task command/arg matches curl, wget, powershell/pwsh, cmd, certutil, bitsadmin, mshta, `iex`, `Invoke-Expression`, `node -e`, `python -c`, `base64 -d`, etc. **Low** when `folderOpen` is present without a suspicious command. |
-| `whitespace_padding` | medium | Source files with a run of 100+ spaces/tabs hiding code past the right edge of the screen: code followed by 100+ spaces then more code (`\S[ \t]{100,}\S`), or a leading 100+ space run followed by payload-like code (curl/wget/powershell/eval/http/base64). Plain trailing whitespace and deep indentation are not flagged. |
-| `bidi_override` | high | Unicode bidirectional override/isolate characters (U+202A–U+202E, U+2066–U+2069) in source files — "Trojan Source" style code spoofing. |
-| `package_postinstall` | high | `package.json` lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`, `prepublish`, `prepublishOnly`) containing curl/wget/powershell/node -e/base64/shell commands. |
-| `git_hook` | high | Files under `.git/hooks/` (excluding stock `*.sample` files) containing network or shell commands (pre-commit, post-checkout, post-merge, etc.). |
-| `svg_suspicious` | high / medium / info | `.svg` files with `<script>` plus a long base64 or percent-encoded blob (**high**), `<script>` alone (**medium**), or an encoded blob alone (**info**). |
-| `js_obfuscator` | info | Obfuscator.io-style markers in JS/TS: many `_0x…` identifiers, hex-indexed decoder calls/lookups and a string array. Weak signal only. |
-| `gh_hosts_yml` | high | GitHub CLI `hosts.yml` (`%AppData%\GitHub CLI\hosts.yml` on Windows, `~/.config/gh/hosts.yml` on WSL/Linux) containing a plaintext `oauth_token:` — the 1Password-style token-theft target. Token is masked in output. |
-| `git_credentials` | high | `.git-credentials` with embedded `https://user:token@host` credentials. |
-| `npmrc_token` | high | `.npmrc` with `_authToken=` / `_auth=` registry token. |
-| `netrc_credentials` | high | `.netrc` / `_netrc` with plaintext `password`. |
-| `env_github_token` | high | `.env` / `.env.*` with `GITHUB_TOKEN=` / `GH_TOKEN=` / `GITHUB_ENTERPRISE_TOKEN=`. |
+All rules are HIGH severity and mask secret values in output (first 4 characters
+plus length). Key material is never printed.
 
-## Files
+| Rule | Artifact |
+|------|----------|
+| `gh_hosts_yml` | GitHub CLI `hosts.yml` (`%AppData%\GitHub CLI\hosts.yml` on Windows, `~/.config/gh/hosts.yml` on WSL/Linux) containing a plaintext `oauth_token:` (host-level or nested `users:` entry). |
+| `git_credentials` | `.git-credentials` with embedded `https://user:token@host` credentials. |
+| `npmrc_token` | `.npmrc` with an `_authToken=` / `_auth=` registry token. |
+| `netrc_credentials` | `.netrc` / `_netrc` with a plaintext `password`. |
+| `env_github_token` | `.env` / `.env.*` with `GITHUB_TOKEN=`, `GH_TOKEN=`, `GITHUB_ENTERPRISE_TOKEN=` or `GH_ENTERPRISE_TOKEN=`. |
+| `aws_credentials` | `.aws/credentials` with both `aws_access_key_id` and `aws_secret_access_key`. |
+| `azure_credentials` | `.azure/accessTokens.json`, `.azure/azureProfile.json`, `azureProfile.json` or `msal_token_cache.json` exposing `accessToken` / `refreshToken` / `secret` fields. |
+| `gcloud_credentials` | `application_default_credentials.json` with `client_secret` / `refresh_token`. |
+| `kube_config` | `.kube/config` containing a `token:` or embedded `client-key-data:` / `client-certificate-data:`. |
+| `docker_config` | `.docker/config.json` with a base64 `"auth"` blob or `"identitytoken"`. |
+| `pypirc_token` | `.pypirc` with a `password =` value. |
+| `ssh_private_key` | `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `*.pem` or `*.ppk` containing private key material (`BEGIN ... PRIVATE KEY`, or PuTTY key header). Reports path and key type only. |
+| `vault_token` | Non-empty `.vault-token` file. |
+| `shell_history_token` | `ConsoleHost_history.txt`, `.bash_history` or `.zsh_history` lines containing token-like strings (`ghp_`, `gho_`, `github_pat_`, `glpat-`, `npm_`, `AKIA[0-9A-Z]{16}`, `Bearer <token>`). |
+| `gitconfig_token` | `.gitconfig` / `.git/config` URL containing `https://user:token@host`. |
+| `token_in_file` (optional, low) | Opt-in sweep (`SCAN_TOKEN_PREFIXES=True`) of other text files up to 1 MB for common token prefixes (`ghp_`, `gho_`, `github_pat_`, `glpat-`, `npm_`, `AKIA…`, `xoxb-` Slack). Off by default to keep runs fast and high-signal. |
 
-- `contagious_scan.py` — the NetExec module (SMB walker, share enumeration, reporting).
-- `detector.py` — pure-Python detection functions (no nxc/impacket imports), shared with the module.
-- `fixtures/benign/` — clean samples that must produce zero findings.
-- `fixtures/malicious/` — one synthetic sample per rule (all URLs use `example.invalid`; contents are harmless markers, not working payloads).
+> Note: on Windows the gh token normally lives in Windows Credential Manager, not
+> `hosts.yml`. `hosts.yml` carries `oauth_token:` when `gh auth login --insecure-storage`
+> was used, when no keyring was available (containers, WSL, CI), or when the login
+> predates gh 2.24. The module reads what is reachable over SMB — the plain-text file.
 
 ## Install
 
-Copy **both** files into the NetExec user modules directory:
+NetExec 1.5.x module API (`class NXCModule`). Copy **both** files into the user
+modules directory (`~/.nxc/modules/` or `$NXC_PATH/modules/`):
 
 ```bash
-cp contagious_scan.py detector.py ~/.nxc/modules/
-```
-
-`$NXC_PATH/modules/` is used instead if `NXC_PATH` is set. No restart or reinstall needed —
-NetExec discovers the module on the next run.
-
-Verify:
-
-```bash
-nxc smb --list-modules | grep contagious_scan
-nxc smb -M contagious_scan --options
+cp devcreds_scan.py detector.py ~/.nxc/modules/
+nxc smb --list-modules | grep devcreds_scan
 ```
 
 ## Usage
 
 ```bash
-# Default: enumerate shares and walk C$\Users (admin share) with the current credentials
-nxc smb <TARGET_IP> -u Administrator -p '<PASSWORD>' -M contagious_scan
+# default: walk C$\Users (falls back to readable disk shares if C$ is not accessible)
+nxc smb <TARGET_IP> -u Administrator -p '<PASSWORD>' -M devcreds_scan
 
-# Scan a specific share / subfolder (comma-separated roots allowed)
-nxc smb <TARGET_IP> -u Administrator -p '<PASSWORD>' -M contagious_scan \
-    -o CONTAGIOUS_SCAN_PATH='C$\Users'
+# explicit root(s)
+nxc smb <TARGET_IP> -u Administrator -p '<PASSWORD>' -M devcreds_scan \
+  -o DEVCREDS_SCAN_PATH='C$\Users'
 
-nxc smb <TARGET_IP> -u user -p '<PASSWORD>' -M contagious_scan \
-    -o CONTAGIOUS_SCAN_PATH='Projects,C$\Users\jsmith\Desktop'
+# scan every readable disk share root too
+nxc smb <TARGET_IP> -u Administrator -p '<PASSWORD>' -M devcreds_scan \
+  -o SCAN_ALL_SHARES=True
 
-# Also scan every readable disk share root (e.g. a dev/Projects share)
-nxc smb <TARGET_IP> -u user -p '<PASSWORD>' -M contagious_scan -o SCAN_ALL_SHARES=True
-
-# Tune limits
-nxc smb <TARGET_IP> -u user -p '<PASSWORD>' -M contagious_scan \
-    -o MAX_DEPTH=6 MAX_FILE_SIZE=5242880 MAX_FILES=5000
+# also sweep other text files for common token prefixes (slower, noisier)
+nxc smb <TARGET_IP> -u Administrator -p '<PASSWORD>' -M devcreds_scan \
+  -o SCAN_TOKEN_PREFIXES=True
 ```
 
-Works from any authenticated login (`on_login`), not only admin — it only needs read
-access to the shares. It is read-only: files are listed and downloaded into memory for
-inspection, never written or modified.
-
-### Options
+### Options (`-o KEY=VALUE`)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `CONTAGIOUS_SCAN_PATH` / `SCAN_PATH` | `C$\Users` | Comma-separated roots as `SHARE` or `SHARE\subdir`. When unset, walks `C$\Users` if `C$` is readable, otherwise falls back to readable disk shares. |
+| `DEVCREDS_SCAN_PATH` / `SCAN_PATH` | `C$\Users` | Comma-separated roots as `SHARE` or `SHARE\subdir`. |
 | `SCAN_ALL_SHARES` | `False` | Also scan the root of every readable non-admin disk share. |
+| `SCAN_TOKEN_PREFIXES` | `False` | Opt-in generic token-prefix sweep over arbitrary text files (<= 1 MB). |
 | `MAX_DEPTH` | `6` | Max directory recursion depth below each root. |
-| `MAX_FILE_SIZE` | `2097152` (2 MB) | Files larger than this are skipped (checked before and during download). |
+| `MAX_FILE_SIZE` | `2097152` (2 MB) | Files larger than this are skipped. |
 | `MAX_FILES` | `2000` | Max candidate files inspected per host. |
 
-Skipped automatically: `node_modules`, `__pycache__`, `.venv`, `venv`, `site-packages`,
-`.git/objects`, `.git/lfs`, `.git/logs`, `.git/refs`, lockfiles (`package-lock.json`,
-`yarn.lock`, …) and `*.sample` git hooks. Access-denied, timeouts and other SMB errors
-are caught per directory/file and counted in the final summary; they never abort the scan.
-
-### Output
-
-Each finding is printed with severity, rule id, UNC-style path (`host\share\path`),
-line number where applicable, and the reason:
+### Example output
 
 ```
-[+] [MEDIUM] whitespace_padding <TARGET_IP>\C$\Users\jsmith\repo\src\index.js line 42: ...
-[!] [HIGH] tasks_folderopen <TARGET_IP>\C$\Users\jsmith\repo\.vscode\tasks.json: ...
-[*] [INFO] js_obfuscator <TARGET_IP>\C$\Users\jsmith\repo\src\bundle.js: ...
+[!] [HIGH] gh_hosts_yml       <TARGET_IP>\C$\Users\jsmith\AppData\Roaming\GitHub CLI\hosts.yml: GitHub CLI hosts.yml exposes 1 plaintext OAuth token(s): gho_…(36 chars)
+[!] [HIGH] git_credentials    <TARGET_IP>\C$\Users\jsmith\.git-credentials: Plaintext git credentials: jsmith:ghp_…(40 chars)@github.com
+[!] [HIGH] npmrc_token        <TARGET_IP>\C$\Users\jsmith\.npmrc: npm registry auth token in .npmrc: npm_…(36 chars)
+[!] [HIGH] aws_credentials    <TARGET_IP>\C$\Users\jsmith\.aws\credentials: AWS access key pair in credentials file: aws_access_key_id=AKIA…(20 chars), aws_secret_access_key=wJal…(40 chars)
+[!] [HIGH] ssh_private_key    <TARGET_IP>\C$\Users\jsmith\.ssh\id_rsa line 1: Private key material present (OPENSSH PRIVATE KEY); key content not emitted
+[!] [HIGH] shell_history_token <TARGET_IP>\C$\Users\jsmith\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt line 12: Shell history contains token-like string(s) at line(s) 12: ghp_=ghp_…(40 chars)
 ```
 
-A per-host summary line reports files inspected, findings, oversized files skipped and
-error count.
+Secrets are never printed in full — only a 4-char prefix and length.
 
-## Offline testing
+## Offline detector + fixtures
 
-`detector.py` has no NetExec/impacket dependency and can be run standalone:
+`detector.py` is stdlib-only and can be run without NetExec:
 
 ```bash
-python3 detector.py fixtures/
+python3 detector.py fixtures/        # self-test: malicious/ hits all rules, benign/ clean
+python3 detector.py /path/to/dir     # scan a local directory
 ```
 
-It scans `fixtures/malicious/` and `fixtures/benign/`, prints the findings and checks that
-all 7 expected rules fire on the malicious samples and zero findings occur on the benign
-ones (exit code 0 = PASS). Any other directory can be scanned with
-`python3 detector.py /path/to/dir`.
-
-## Detection rationale
-
-- **VS Code auto-run tasks** — `tasks.json` with `runOn: folderOpen` executes a shell
-  command the moment the victim opens the cloned folder in VS Code, no click required.
-  Contagious Interview repos are reported to use this to fetch stage-2 payloads
-  (BeaverTail / InvisibleFerret / related loaders).
-- **Whitespace hiding** — padding a malicious line with 100+ spaces pushes it off-screen
-  in editors and diff views. Humans reviewing the "challenge" miss it; the interpreter
-  does not.
-- **Bidi overrides** — Unicode controls (U+202A–U+202E, U+2066–U+2069) reorder displayed
-  source text so code looks like a comment or string. This is the Trojan Source class of
-  attacks and is rarely legitimate in application source.
-- **npm lifecycle scripts** — `npm install` runs `preinstall`/`install`/`postinstall`/
-  `prepare` automatically. Fake challenge repos are reported to abuse them for base64
-  loaders, `node -e`, curl/wget and PowerShell.
-- **Git hooks** — a committed `.git/hooks/*` file executes on commit, checkout, merge or
-  push depending on the hook name; attackers pair it with a checkout or branch-switch
-  instruction in the fake task description.
-- **SVG script blobs** — SVG is an HTML/XML document and can carry `<script>`; long
-  base64/percent blobs indicate an embedded encoded stage.
-- **Obfuscator.io markers** — string-array rotation with `_0x…` identifiers and hex
-  indices is the default output of obfuscator.io, commonly used to wrap the loader in the
-  npm packages. This is a weak heuristic and is only reported as `info`.
+`fixtures/` contains benign and malicious samples for every rule (dummy
+`FIXTURE` values, `example.invalid` hosts) so the detection logic can be
+unit-tested offline.
 
 ## Limitations
 
-- **No execution / behavioral analysis** — the module only inspects static file content.
-  A repo that fetches its payload through a benign-looking script or native binary is not
-  caught.
-- **SMB has no Unix execute bit** — `.git/hooks/*` files are treated as candidate hooks
-  regardless of permissions (only `*.sample` is excluded). Expect benign hooks to be
-  inspected; they only flag if their content matches the suspicious command regex.
-- **Heuristics can false-positive** — legitimate VS Code tasks with `folderOpen`, minified
-  or base64-heavy SVGs, and heavily obfuscated (but benign) JS bundles can produce
-  medium/low/info findings. Triage each finding.
-- **Bounded coverage** — depth (4), size (2 MB) and file count (2000) caps mean very deep
-  or very large repositories can be partially scanned; raise them via options if needed.
-- **Only scans text/source files** — binaries, archives (zip/7z) and Office documents are
-  not unpacked.
-- **Encrypted/UTF-16 files** — UTF-8, UTF-8 BOM and UTF-16 BOM/LE are handled; exotic
-  encodings fall back to UTF-8 with replacement characters.
-- **Not exhaustive for all variants** — the rule set covers the common reported artifacts
-  (tasks.json, whitespace/bidi, npm lifecycle, git hooks, SVG, obfuscator.io) but new
-  lure techniques may not match.
+- Windows Credential Manager / macOS Keychain / Secret Service are not readable
+  over SMB — only plain-text files on disk are found.
+- Plain-text inspection only: encrypted stores, DPAPI blobs, browser profiles
+  and archives are not parsed.
+- Files > 2 MB, beyond depth 6, or past 2000 candidate files per host are
+  skipped (tunable via options). `SCAN_TOKEN_PREFIXES` is off by default and
+  applies a 1 MB per-file limit.
+- The generic `token_in_file` rule is low severity and best-effort; use it for
+  coverage, not as the primary signal.
 
-## References
+## Background
 
-- Palo Alto Networks Unit 42 — "Contagious Interview: DPRK Threat Actors Lure Software
-  Developers with Fake Job Interviews" (Nov 2023) and follow-ups on BeaverTail /
-  InvisibleFerret and npm supply-chain abuse: <https://unit42.paloaltonetworks.com/>
-- Google Threat Intelligence / Mandiant reporting on UNC5267 ("Contagious Interview")
-  fake-recruiter campaigns: <https://cloud.google.com/blog/topics/threat-intelligence>
-- Socket and Checkmarx research on malicious npm packages using `postinstall` hooks,
-  `tasks.json` `folderOpen`, and obfuscated loaders: <https://socket.dev/blog> ,
-  <https://checkmarx.com/blog/>
-- Trojan Source — bidirectional Unicode attacks on source code (CVE-2021-42574):
-  <https://trojansource.codes/>
-- Obfuscator.io — JavaScript obfuscator whose `_0x…` string-array pattern is matched by
-  the `js_obfuscator` info rule: <https://obfuscator.io/>
+Inspired by the 1Password breach (Nov 2026), where a stolen GitHub CLI OAuth
+token was abused against GitHub's API — a reminder that developer workstations
+hold cleartext tokens worth hunting after initial access.

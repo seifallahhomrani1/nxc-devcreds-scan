@@ -1,0 +1,3 @@
+whoami
+Get-ChildItem
+git status

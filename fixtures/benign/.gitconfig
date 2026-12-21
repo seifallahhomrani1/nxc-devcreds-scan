@@ -1,0 +1,5 @@
+[user]
+    name = Dev User
+    email = dev@example.invalid
+[url "https://github.com/"]
+    insteadOf = gh:

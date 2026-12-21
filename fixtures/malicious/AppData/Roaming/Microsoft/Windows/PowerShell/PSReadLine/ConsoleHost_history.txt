@@ -1,0 +1,3 @@
+whoami
+$env:GITHUB_TOKEN = "ghp_FIXTUREtoken1234567890abcdefghij"
+git status
