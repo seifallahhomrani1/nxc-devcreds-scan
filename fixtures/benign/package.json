@@ -1,0 +1,13 @@
+{
+  "name": "benign-example-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "jest",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "express": "^4.18.0"
+  }
+}
